@@ -6,12 +6,13 @@ VERSION="${NETBIRD_UNIFI_VERSION:-latest}"
 ROOT="/data/netbird"
 NONINTERACTIVE="${NETBIRD_UNIFI_NONINTERACTIVE:-false}"
 
-fail(){ printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-case "${NETBIRD_ROOT:-}" in ''|/data/netbird) :;; *) fail "NETBIRD_ROOT is not supported; netbird-unifi uses /data/netbird";; esac
-[ "$(id -u)" -eq 0 ] || fail "Run this installer as root"
-command -v curl >/dev/null 2>&1 || fail "curl is required"
-command -v tar >/dev/null 2>&1 || fail "tar is required"
-command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required"
+# Keep this helper distinct from the fail function loaded from common.sh.
+installer_fail(){ printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+case "${NETBIRD_ROOT:-}" in ''|/data/netbird) :;; *) installer_fail "NETBIRD_ROOT is not supported; netbird-unifi uses /data/netbird";; esac
+[ "$(id -u)" -eq 0 ] || installer_fail "Run this installer as root"
+command -v curl >/dev/null 2>&1 || installer_fail "curl is required"
+command -v tar >/dev/null 2>&1 || installer_fail "tar is required"
+command -v sha256sum >/dev/null 2>&1 || installer_fail "sha256sum is required"
 
 if command -v ubnt-device-info >/dev/null 2>&1; then
   printf 'Detected: %s (%s)\n' "$(ubnt-device-info model 2>/dev/null || true)" "$(ubnt-device-info firmware 2>/dev/null || true)"
@@ -61,7 +62,7 @@ curl -fsSL --retry 3 --retry-delay 2 -o "$tmp/netbird-unifi.tgz" "$URL"
 curl -fsSL --retry 3 --retry-delay 2 -o "$tmp/netbird-unifi.tgz.sha256" "$URL.sha256"
 (cd "$tmp" && sha256sum -c netbird-unifi.tgz.sha256)
 tar xzf "$tmp/netbird-unifi.tgz" -C "$tmp"
-if [ ! -f "$tmp/netbird/manage.sh" ] || [ ! -f "$tmp/netbird/common.sh" ] || [ ! -f "$tmp/netbird/LICENSE" ]; then fail "Invalid netbird-unifi package"; fi
+if [ ! -f "$tmp/netbird/manage.sh" ] || [ ! -f "$tmp/netbird/common.sh" ] || [ ! -f "$tmp/netbird/LICENSE" ]; then installer_fail "Invalid netbird-unifi package"; fi
 
 # Reuse the package's validated literal writer for first-install configuration.
 unset NETBIRD_UNIFI_TESTING ENV_FILE SYSTEMD_UNIT_DIR SYSCONFIG_FILE APT_SOURCE APT_KEY \
@@ -70,7 +71,7 @@ unset NETBIRD_UNIFI_TESTING ENV_FILE SYSTEMD_UNIT_DIR SYSCONFIG_FILE APT_SOURCE 
 # shellcheck disable=SC1091
 . "$tmp/netbird/common.sh"
 
-[ ! -L "$ROOT" ] || fail "Refusing to install through symlinked $ROOT"
+[ ! -L "$ROOT" ] || installer_fail "Refusing to install through symlinked $ROOT"
 mkdir -p "$ROOT"
 install -m 0755 "$tmp/netbird/manage.sh" "$ROOT/manage.sh"
 install -m 0644 "$tmp/netbird/common.sh" "$ROOT/common.sh"
@@ -80,7 +81,7 @@ install -m 0755 "$tmp/netbird/on-boot.sh" "$ROOT/on-boot.sh"
 install -m 0644 "$tmp/netbird/netbird-env" "$ROOT/netbird-env.dist"
 install -m 0644 "$tmp/netbird/LICENSE" "$ROOT/LICENSE"
 
-[ ! -L "$ROOT/netbird-env" ] || fail "Refusing to use symlinked $ROOT/netbird-env"
+[ ! -L "$ROOT/netbird-env" ] || installer_fail "Refusing to use symlinked $ROOT/netbird-env"
 if [ ! -f "$ROOT/netbird-env" ]; then
   NB_STATE_DIR="${NB_STATE_DIR:-/data/netbird/state}"
   NB_DISABLE_EBPF_WG_PROXY="${NB_DISABLE_EBPF_WG_PROXY:-true}"
@@ -95,7 +96,7 @@ if [ ! -f "$ROOT/netbird-env" ]; then
   case "$default_client_routes" in
     enabled) default_accept_routes=true;;
     disabled) default_accept_routes=false;;
-    *) fail "NETBIRD_CLIENT_ROUTES must be enabled/disabled";;
+    *) installer_fail "NETBIRD_CLIENT_ROUTES must be enabled/disabled";;
   esac
 
   if [ "$interactive" = true ]; then
@@ -124,7 +125,7 @@ if [ ! -f "$ROOT/netbird-env" ]; then
     printf '  Routing mode:     %s\n' "$NETBIRD_ROUTING_MODE" >/dev/tty
     printf '  Automatic update: %s\n\n' "$NETBIRD_AUTOUPDATE" >/dev/tty
     confirmed="$(ask_yes_no 'Continue with this configuration?' true)"
-    [ "$confirmed" = true ] || fail "Installation cancelled"
+    [ "$confirmed" = true ] || installer_fail "Installation cancelled"
   else
     NB_HOSTNAME="$default_hostname"
     NB_MANAGEMENT_URL="$default_management"
