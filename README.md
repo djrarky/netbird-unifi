@@ -10,6 +10,9 @@ The persistence and lifecycle design is based on Sierra Softworks'
 
 ## Installation
 
+Use this as the primary NetBird installer on the gateway. Migration from a
+separately installed NetBird client is outside its scope.
+
 1. Connect to your UniFi gateway over SSH and become `root`.
 
 2. Run the installer:
@@ -54,7 +57,7 @@ curl -fsSL https://raw.githubusercontent.com/djrarky/netbird-unifi/main/install.
 ## Compatibility
 
 This project is designed for UniFi OS 2.x and newer Cloud Gateways which provide
-`apt`, `systemd`, and a working `/dev/net/tun` device.
+`apt`, `systemd`, `flock`, and a working `/dev/net/tun` device.
 
 > [!TIP]
 > You can collect the device model, firmware, TUN, service, port, and known
@@ -150,12 +153,27 @@ While the maintenance units remain installed, their daily run repairs a missing
 package or integration files. It only upgrades an already installed package when
 `NETBIRD_AUTOUPDATE="true"` is set in `netbird-env`.
 
+Installation, configuration, and package operations use a kernel `flock` under
+`/run/netbird-unifi`; a competing operation fails with a busy message. The lock
+is released when its descriptors close, so an abandoned PID file cannot block
+later runs.
+
+After a firmware update, maintenance waits for `ubnt-dpkg-restore.service` before
+starting package operations. Manual commands and the optional boot hook also
+check before every apt invocation, including dependency installation and removal.
+If the restore is still running after 30 minutes, the command fails without
+running apt; the maintenance service retries five minutes later. Firmware without
+that restore unit does not require a wait.
+
 ### Checking status
 
 ```sh
 /data/netbird/manage.sh status
 /data/netbird/manage.sh diagnose
 ```
+
+`manage.sh status` preserves NetBird's exit code and returns a failure when the
+NetBird package is not installed.
 
 ### Removing NetBird
 

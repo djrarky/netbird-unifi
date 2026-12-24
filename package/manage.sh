@@ -39,7 +39,8 @@ cmd_restart(){ preflight_runtime; systemctl restart netbird.service; }
 
 cmd_status(){
   preflight; show_summary; log ""; log "Effective NetBird status"
-  if netbird_installed; then netbird status -d "$@" || true; else log "NetBird package is not installed"; fi
+  netbird_installed || fail "NetBird package is not installed"
+  netbird status -d "$@"
 }
 
 cmd_diagnose(){
@@ -60,13 +61,13 @@ cmd_diagnose(){
 cmd_uninstall(){
   preflight_cleanup; acquire_lock
   package_installed=false
-  if netbird_installed; then need apt-get; package_installed=true; fi
+  if netbird_installed; then need apt-get; wait_for_unifi_restore; package_installed=true; fi
   if has netbird; then netbird down >/dev/null 2>&1 || true; fi
   systemctl disable --now netbird-install.timer >/dev/null 2>&1 || true
   systemctl disable netbird-install.service >/dev/null 2>&1 || true
   systemctl disable --now netbird.service >/dev/null 2>&1 || true
   rm -f "$BOOT_HOOK"
-  if [ "$package_installed" = true ] && ! apt-get remove -y netbird; then
+  if [ "$package_installed" = true ] && ! apt_get remove -y netbird; then
     release_lock
     fail "NetBird package removal failed. Package support files were preserved so uninstall can be retried; check service and timer state."
   fi

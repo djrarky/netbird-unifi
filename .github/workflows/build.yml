@@ -30,6 +30,8 @@ jobs:
         run: sh ./tests/test.sh
       - name: Mocked lifecycle tests
         run: sh ./tests/lifecycle.test.sh
+      - name: Locking and firmware recovery tests
+        run: sh ./tests/recovery.test.sh
       - name: Package smoke test
         run: |
           bash ./build/package.sh . ./dist

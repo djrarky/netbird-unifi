@@ -66,7 +66,7 @@ if [ ! -f "$tmp/netbird/manage.sh" ] || [ ! -f "$tmp/netbird/common.sh" ] || [ !
 
 # Reuse the package's validated literal writer for first-install configuration.
 unset NETBIRD_UNIFI_TESTING ENV_FILE SYSTEMD_UNIT_DIR SYSCONFIG_FILE APT_SOURCE APT_KEY \
-  PORT_FILE LOCK_DIR BOOT_HOOK_FILE PACKAGE_ROOT 2>/dev/null || true
+  PORT_FILE LOCK_DIR LOCK_FILE BOOT_HOOK_FILE PACKAGE_ROOT 2>/dev/null || true
 # shellcheck source=package/common.sh
 # shellcheck disable=SC1091
 . "$tmp/netbird/common.sh"

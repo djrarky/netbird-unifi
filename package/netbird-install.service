@@ -2,6 +2,10 @@
 Description=Ensure NetBird is installed and healthy on UniFi OS
 Wants=network-online.target
 After=network-online.target
+# UniFi restores its applications with multiple apt runs after firmware updates.
+# Ordering alone does not cover manual commands or the optional boot hook; those
+# also wait for the restore in manage.sh before invoking apt.
+After=ubnt-dpkg-restore.service
 RequiresMountsFor=/data/netbird
 StartLimitIntervalSec=0
 

@@ -17,6 +17,7 @@ jobs:
         run: |
           sh ./tests/test.sh
           sh ./tests/lifecycle.test.sh
+          sh ./tests/recovery.test.sh
       - name: Build release package
         run: bash ./build/package.sh ./ ./dist
       - name: Create draft release with verified assets

@@ -26,7 +26,7 @@ export SYSCONFIG_FILE="$TMP/etc/sysconfig/netbird"
 export APT_SOURCE="$TMP/apt/netbird.list"
 export APT_KEY="$TMP/key/netbird.gpg"
 export PORT_FILE="$TMP/data/netbird/.applied-wireguard-port"
-export LOCK_DIR="$TMP/data/netbird/.manage.lock"
+export LOCK_FILE="$TMP/run/netbird-unifi/manage.lock"
 export BOOT_HOOK_FILE="$TMP/on_boot.d/20-netbird.sh"
 export PACKAGE_ROOT="$REPO_ROOT/package"
 # shellcheck source=package/common.sh
@@ -39,6 +39,7 @@ reject(){ if ("$@") >/dev/null 2>&1; then echo "expected rejection: $*" >&2; exi
 # including lines after both the legacy marker and the new bounded block.
 cat >"$SYSCONFIG" <<'EOF'
 BEFORE="keep"
+NB_TPM_PIN="dummy-secret"
 # netbird-unifi managed environment
 NB_STATE_DIR="old"
 AFTER_LEGACY="keep"
@@ -48,7 +49,10 @@ INSIDE_BLOCK="also-keep"
 # END netbird-unifi managed environment
 AFTER_NEW="keep"
 EOF
+chmod 0600 "$SYSCONFIG"
 load_env; validate_env; sync_netbird_environment
+assert test "$(stat -c %a "$SYSCONFIG")" = 600
+assert grep -qx 'NB_TPM_PIN="dummy-secret"' "$SYSCONFIG"
 first="$(cat "$SYSCONFIG")"
 sync_netbird_environment
 assert test "$first" = "$(cat "$SYSCONFIG")"
@@ -58,6 +62,28 @@ assert grep -q '^NB_DISABLE_EBPF_WG_PROXY="true"$' "$SYSCONFIG"
 assert test "$(grep -c '^# BEGIN netbird-unifi managed environment$' "$SYSCONFIG")" -eq 1
 assert test "$(grep -c '^# END netbird-unifi managed environment$' "$SYSCONFIG")" -eq 1
 assert test "$(grep -c '^NB_STATE_DIR=' "$SYSCONFIG")" -eq 1
+
+# Both the original and temporary environment files must be private before any
+# administrator settings are copied, even when the caller's umask is permissive.
+for operation in sync_netbird_environment remove_netbird_environment; do
+  SYSCONFIG_FILE="$TMP/private-environment" sh -s "$REPO_ROOT/package/common.sh" "$operation" <<'EOF'
+set -eu
+. "$1"
+load_env
+printf 'NB_TPM_PIN="dummy-secret"\n' >"$SYSCONFIG"
+chmod 0644 "$SYSCONFIG"
+filter_netbird_environment(){
+  [ "$(stat -c %a "$1")" = 600 ]
+  [ "$(stat -c %a "$2")" = 600 ]
+  cat "$1" >"$2"
+}
+umask 000
+"$2"
+[ "$(umask)" = 0000 ]
+[ "$(stat -c %a "$SYSCONFIG")" = 600 ]
+grep -qx 'NB_TPM_PIN="dummy-secret"' "$SYSCONFIG"
+EOF
+done
 
 # Legacy routing has one meaning. It does not silently disable broad/exit routes.
 sed -i 's/NETBIRD_ROUTING_MODE="auto"/NETBIRD_ROUTING_MODE="legacy"/' "$ENV_FILE"
@@ -134,10 +160,21 @@ case "$notice" in *'old: UDP/41642'*'new: UDP/51821'*'normally requires no inbou
 # Auto-update network failure is non-fatal when an installed NetBird exists.
 cat >"$TMP/bin/dpkg-query" <<'EOF'
 #!/bin/sh
+[ "${NETBIRD_PACKAGE_MISSING:-false}" != true ] || exit 1
 printf 'install ok installed'
 EOF
 cat >"$TMP/bin/netbird" <<'EOF'
 #!/bin/sh
+if [ -n "${CLEANUP_CALLS:-}" ]; then printf 'netbird %s\n' "$*" >>"$CLEANUP_CALLS"; fi
+case "$*" in
+  version) printf 'test-version\n';;
+  status*)
+    printf 'native status output\n'
+    if [ "${NETBIRD_STATUS_EXIT:-0}" -ne 0 ]; then printf 'native status error\n' >&2; fi
+    exit "${NETBIRD_STATUS_EXIT:-0}";;
+  'service install')
+    if [ "${NETBIRD_SERVICE_INSTALL_FAIL:-false}" = true ]; then printf 'native install error\n' >&2; exit 23; fi;;
+esac
 exit 0
 EOF
 cat >"$TMP/bin/apt-get" <<'EOF'
@@ -151,6 +188,10 @@ EOF
 cat >"$TMP/bin/gpg" <<'EOF'
 #!/bin/sh
 cat
+EOF
+cat >"$TMP/bin/systemctl" <<'EOF'
+#!/bin/sh
+printf 'LoadState=not-found\nActiveState=inactive\n'
 EOF
 chmod +x "$TMP/bin/"*
 ORIGINAL_PATH="$PATH"
@@ -170,6 +211,9 @@ EOF
 cat >"$TMP/bin/systemctl" <<'EOF'
 #!/bin/sh
 printf 'systemctl %s\n' "$*" >>"$CLEANUP_CALLS"
+if [ "$1" = show ]; then printf 'LoadState=not-found\nActiveState=inactive\n'; exit 0; fi
+if [ "$*" = "${SYSTEMCTL_FAIL:-}" ]; then printf 'native systemctl error: %s\n' "$*" >&2; exit 23; fi
+if [ "$*" = 'cat netbird.service' ] && [ "${NETBIRD_SERVICE_MISSING:-false}" = true ]; then exit 1; fi
 exit 0
 EOF
 cat >"$TMP/bin/apt-get" <<'EOF'
@@ -178,6 +222,71 @@ printf 'apt-get %s\n' "$*" >>"$CLEANUP_CALLS"
 [ "${APT_REMOVE_FAIL:-false}" != true ]
 EOF
 chmod +x "$TMP/bin/id" "$TMP/bin/systemctl" "$TMP/bin/apt-get"
+
+# Required unit setup failures must stop at the failed command and preserve the
+# underlying diagnostic, rather than claiming boot persistence is configured.
+: >"$calls"
+mkdir "$TMP/copy-failure-units"
+if failure_output="$(SYSTEMD_UNIT_DIR="$TMP/copy-failure-units" sh -c '. "$1"; cp(){ printf partial >"$2"; return 23; }; ensure_units' sh "$REPO_ROOT/package/common.sh" 2>&1)"; then
+  echo "unit setup unexpectedly succeeded after a partial copy failed" >&2; exit 1
+fi
+case "$failure_output" in *'Failed to install netbird-install.service'*) :;; *) echo "missing unit copy diagnostic" >&2; exit 1;; esac
+assert test ! -s "$calls"
+
+for failed_call in daemon-reload 'enable netbird-install.service' 'enable --now netbird-install.timer'; do
+  : >"$calls"
+  if failure_output="$(SYSTEMCTL_FAIL="$failed_call" sh -c '. "$1"; ensure_units' sh "$REPO_ROOT/package/common.sh" 2>&1)"; then
+    echo "unit setup unexpectedly succeeded after $failed_call failed" >&2; exit 1
+  fi
+  case "$failure_output" in *'native systemctl error:'*'ERROR:'*) :;; *) echo "missing unit setup diagnostic" >&2; exit 1;; esac
+  assert test "$(tail -n 1 "$calls")" = "systemctl $failed_call"
+done
+ensure_units
+
+for failed_call in 'enable netbird.service' 'start netbird.service'; do
+  : >"$calls"
+  if failure_output="$(SYSTEMCTL_FAIL="$failed_call" sh -c '. "$1"; ensure_service' sh "$REPO_ROOT/package/common.sh" 2>&1)"; then
+    echo "service setup unexpectedly succeeded after $failed_call failed" >&2; exit 1
+  fi
+  case "$failure_output" in *'native systemctl error:'*'ERROR:'*) :;; *) echo "missing service setup diagnostic" >&2; exit 1;; esac
+  assert test "$(tail -n 1 "$calls")" = "systemctl $failed_call"
+done
+
+: >"$calls"
+if failure_output="$(NETBIRD_SERVICE_MISSING=true NETBIRD_SERVICE_INSTALL_FAIL=true sh -c '. "$1"; ensure_service' sh "$REPO_ROOT/package/common.sh" 2>&1)"; then
+  echo "service setup unexpectedly succeeded after native install failed" >&2; exit 1
+fi
+case "$failure_output" in *'native install error'*'ERROR:'*) :;; *) echo "missing native service install diagnostic" >&2; exit 1;; esac
+assert test "$(tail -n 1 "$calls")" = 'netbird service install'
+
+: >"$calls"
+if failure_output="$(NETBIRD_SERVICE_MISSING=true SYSTEMCTL_FAIL=daemon-reload sh -c '. "$1"; ensure_service' sh "$REPO_ROOT/package/common.sh" 2>&1)"; then
+  echo "service setup unexpectedly succeeded after daemon-reload failed" >&2; exit 1
+fi
+case "$failure_output" in *'native systemctl error:'*'ERROR:'*) :;; *) echo "missing service reload diagnostic" >&2; exit 1;; esac
+assert test "$(tail -n 1 "$calls")" = 'systemctl daemon-reload'
+NETBIRD_SERVICE_MISSING=true ensure_service
+
+# Status preserves native output and the exact failure code, reports a missing
+# package as failure, and still forwards extra arguments on successful calls.
+if status_output="$(NETBIRD_STATUS_EXIT=23 sh "$REPO_ROOT/package/manage.sh" status 2>&1)"; then
+  echo "status unexpectedly succeeded after a daemon error" >&2; exit 1
+else
+  assert test "$?" -eq 23
+fi
+case "$status_output" in *'native status output'*'native status error'*) :;; *) echo "native status output was lost" >&2; exit 1;; esac
+
+: >"$calls"
+if status_output="$(NETBIRD_PACKAGE_MISSING=true sh "$REPO_ROOT/package/manage.sh" status 2>&1)"; then
+  echo "status unexpectedly succeeded without the package" >&2; exit 1
+fi
+case "$status_output" in *'NetBird package is not installed'*) :;; *) echo "missing package was not reported" >&2; exit 1;; esac
+if grep -q '^netbird status' "$calls"; then echo "status called an absent package" >&2; exit 1; fi
+
+status_output="$(sh "$REPO_ROOT/package/manage.sh" status --json)"
+case "$status_output" in *'native status output'*) :;; *) echo "successful native status output was lost" >&2; exit 1;; esac
+assert test "$(tail -n 1 "$calls")" = 'netbird status -d --json'
+
 printf 'BROKEN=$(touch %s)\n' "$TMP/config-executed" >"$ENV_FILE"
 printf 'unit\n' >"$SYSTEMD_UNIT_DIR/netbird-install.service"
 printf 'unit\n' >"$SYSTEMD_UNIT_DIR/netbird-install.timer"
@@ -187,6 +296,7 @@ printf 'hook\n' >"$BOOT_HOOK"
 printf '41642\n' >"$PORT_FILE"
 cat >"$SYSCONFIG" <<'EOF'
 ADMIN_BEFORE="keep"
+NB_TPM_PIN="dummy-secret"
 # BEGIN netbird-unifi managed environment
 NB_STATE_DIR='/data/netbird/state'
 # END netbird-unifi managed environment
@@ -211,6 +321,8 @@ assert test ! -e "$APT_SOURCE"
 assert test ! -e "$APT_KEY"
 assert grep -q '^ADMIN_BEFORE="keep"$' "$SYSCONFIG"
 assert grep -q '^ADMIN_AFTER="keep"$' "$SYSCONFIG"
+assert grep -qx 'NB_TPM_PIN="dummy-secret"' "$SYSCONFIG"
+assert test "$(stat -c %a "$SYSCONFIG")" = 600
 if grep -q 'netbird-unifi managed environment\|^NB_STATE_DIR=' "$SYSCONFIG"; then echo "managed sysconfig content survived uninstall" >&2; exit 1; fi
 assert grep -q '^systemctl daemon-reload$' "$calls"
 

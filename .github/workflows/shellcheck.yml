@@ -23,3 +23,4 @@ jobs:
         run: |
           shellcheck -x install.sh package/manage.sh package/on-boot.sh build/package.sh
           shellcheck -x -e SC2154 package/common.sh
+          shellcheck -x tests/recovery.test.sh

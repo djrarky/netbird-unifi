@@ -13,7 +13,7 @@ if [ "${NETBIRD_UNIFI_TESTING:-false}" = true ]; then
   APT_SOURCE="${APT_SOURCE:-/etc/apt/sources.list.d/netbird.list}"
   APT_KEY="${APT_KEY:-/usr/share/keyrings/netbird-archive-keyring.gpg}"
   PORT_FILE="${PORT_FILE:-$NETBIRD_ROOT/.applied-wireguard-port}"
-  LOCK="${LOCK_DIR:-$NETBIRD_ROOT/.manage.lock}"
+  LOCK="${LOCK_FILE:-/run/netbird-unifi/manage.lock}"
   BOOT_HOOK="${BOOT_HOOK_FILE:-/data/on_boot.d/20-netbird.sh}"
 else
   ENV_FILE="$NETBIRD_ROOT/netbird-env"
@@ -22,7 +22,7 @@ else
   APT_SOURCE="/etc/apt/sources.list.d/netbird.list"
   APT_KEY="/usr/share/keyrings/netbird-archive-keyring.gpg"
   PORT_FILE="$NETBIRD_ROOT/.applied-wireguard-port"
-  LOCK="$NETBIRD_ROOT/.manage.lock"
+  LOCK="/run/netbird-unifi/manage.lock"
   BOOT_HOOK="/data/on_boot.d/20-netbird.sh"
 fi
 
@@ -117,8 +117,6 @@ preflight(){
 preflight_runtime(){ preflight; [ -c /dev/net/tun ] || fail "/dev/net/tun is required"; }
 preflight_package(){
   preflight_runtime; need apt-get; need curl
-  if ! has gpg; then apt-get update; apt-get install -y ca-certificates gnupg; fi
-  need gpg
 }
 preflight_cleanup(){
   [ "$(id -u)" -eq 0 ] || fail "Run as root"
@@ -134,14 +132,17 @@ validate_purge_target(){
 }
 
 acquire_lock(){
+  need flock
   [ ! -L "$NETBIRD_ROOT" ] || fail "Refusing to use symlinked $NETBIRD_ROOT"
   mkdir -p "$(dirname "$LOCK")"
-  if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" >"$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT INT TERM HUP; return; fi
-  p="$(cat "$LOCK/pid" 2>/dev/null || true)"
-  if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then rm -rf "$LOCK"; mkdir "$LOCK"; printf '%s\n' "$$" >"$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT INT TERM HUP; return; fi
-  fail "Another lifecycle operation is running${p:+ (PID $p)}"
+  [ ! -L "$LOCK" ] || fail "Refusing to use symlinked $LOCK"
+  # Keep the inode in place: unlinking a flock file allows two independent locks.
+  # The kernel releases the lock when its descriptors close, including on crash.
+  exec 9>>"$LOCK"
+  chmod 0600 "$LOCK"
+  flock -n 9 || fail "Another lifecycle operation is running, or $LOCK could not be locked"
 }
-release_lock(){ rm -rf "$LOCK"; trap - EXIT INT TERM HUP; }
+release_lock(){ flock -u 9; exec 9>&-; }
 ensure_state(){
   [ ! -L "$NETBIRD_ROOT" ] || fail "Refusing to use symlinked $NETBIRD_ROOT"
   [ ! -L "$NB_STATE_DIR" ] || fail "Refusing to use symlinked $NB_STATE_DIR"
@@ -151,12 +152,18 @@ ensure_state(){
 
 copy_unit(){
   src="$PACKAGE_ROOT/$1"; dst="$UNIT_DIR/$1"; [ -f "$src" ] || fail "Missing $src"
-  if [ -L "$dst" ] || [ ! -f "$dst" ] || ! cmp -s "$src" "$dst"; then rm -f "$dst"; cp "$src" "$dst"; chmod 0644 "$dst"; fi
+  if [ -L "$dst" ] || [ ! -f "$dst" ] || ! cmp -s "$src" "$dst"; then
+    rm -f "$dst" || return 1
+    cp "$src" "$dst" || return 1
+    chmod 0644 "$dst" || return 1
+  fi
 }
 ensure_units(){
-  copy_unit netbird-install.service; copy_unit netbird-install.timer; systemctl daemon-reload
-  systemctl enable netbird-install.service >/dev/null 2>&1 || true
-  systemctl enable --now netbird-install.timer >/dev/null 2>&1 || true
+  copy_unit netbird-install.service || fail "Failed to install netbird-install.service"
+  copy_unit netbird-install.timer || fail "Failed to install netbird-install.timer"
+  systemctl daemon-reload || fail "Failed to reload systemd maintenance units"
+  systemctl enable netbird-install.service || fail "Failed to enable netbird-install.service"
+  systemctl enable --now netbird-install.timer || fail "Failed to enable/start netbird-install.timer"
 }
 ensure_boot_hook(){
   if systemctl cat udm-boot.service >/dev/null 2>&1; then mkdir -p "$(dirname "$BOOT_HOOK")"; cp "$PACKAGE_ROOT/on-boot.sh" "$BOOT_HOOK"; chmod 0755 "$BOOT_HOOK"; fi
@@ -174,10 +181,16 @@ filter_netbird_environment(){
   done <"$input"
 }
 
-sync_netbird_environment(){
-  mkdir -p "$(dirname "$SYSCONFIG")"; touch "$SYSCONFIG"
-  tmp="$SYSCONFIG.tmp.$$"
-  filter_netbird_environment "$SYSCONFIG" "$tmp"
+sync_netbird_environment()(
+  mkdir -p "$(dirname "$SYSCONFIG")"
+  # Administrator settings may contain credentials. Secure both files before
+  # copying any contents, without changing the caller's umask.
+  umask 077
+  touch "$SYSCONFIG"
+  chmod 0600 "$SYSCONFIG"
+  sne_tmp="$(mktemp "$SYSCONFIG.tmp.XXXXXX")"
+  trap 'rm -f "$sne_tmp"' EXIT
+  filter_netbird_environment "$SYSCONFIG" "$sne_tmp"
   {
     printf '%s\n' "$MARKER_BEGIN"
     write_config_value NB_STATE_DIR "$NB_STATE_DIR"
@@ -185,16 +198,58 @@ sync_netbird_environment(){
     write_config_value NB_DISABLE_EBPF_WG_PROXY "$NB_DISABLE_EBPF_WG_PROXY"
     if [ "$NETBIRD_ROUTING_MODE" = legacy ]; then write_config_value NB_USE_LEGACY_ROUTING true; fi
     printf '%s\n' "$MARKER_END"
-  } >>"$tmp"
-  chmod 0644 "$tmp"; mv -f "$tmp" "$SYSCONFIG"
+  } >>"$sne_tmp"
+  mv -f "$sne_tmp" "$SYSCONFIG"
+)
+
+remove_netbird_environment()(
+  [ -f "$SYSCONFIG" ] || return 0
+  umask 077
+  chmod 0600 "$SYSCONFIG"
+  rne_tmp="$(mktemp "$SYSCONFIG.tmp.XXXXXX")"
+  trap 'rm -f "$rne_tmp"' EXIT
+  filter_netbird_environment "$SYSCONFIG" "$rne_tmp"
+  if grep -q '[^[:space:]]' "$rne_tmp"; then mv -f "$rne_tmp" "$SYSCONFIG"; else rm -f "$rne_tmp" "$SYSCONFIG"; fi
+)
+
+wait_for_unifi_restore(){
+  restore_waited=0
+  while :; do
+    restore_status="$(systemctl show -p LoadState -p ActiveState ubnt-dpkg-restore.service 2>&1)" || {
+      case "$restore_status" in *'LoadState=not-found'*) return 0;; esac
+      fail "Unable to check UniFi application restore: $restore_status"
+    }
+    restore_load=; restore_state=
+    while IFS='=' read -r restore_key restore_value; do
+      case "$restore_key" in
+        LoadState) restore_load="$restore_value";;
+        ActiveState) restore_state="$restore_value";;
+      esac
+    done <<EOF
+$restore_status
+EOF
+    case "$restore_load" in
+      not-found) return 0;;
+      loaded|masked) :;;
+      *) fail "Unable to determine UniFi application restore load state: $restore_status";;
+    esac
+    case "$restore_state" in
+      active|inactive|failed) return 0;;
+      activating|deactivating|reloading) :;;
+      *) fail "Unable to determine UniFi application restore activity: $restore_status";;
+    esac
+    if [ "$restore_waited" -ge 1800 ]; then
+      fail "UniFi application restore is still running after 1800 seconds; refusing to run apt alongside it"
+    fi
+    if [ "$restore_waited" -eq 0 ]; then log "Waiting for UniFi application restore to finish before running apt..."; fi
+    sleep 10
+    restore_waited=$((restore_waited + 10))
+  done
 }
 
-remove_netbird_environment(){
-  [ -f "$SYSCONFIG" ] || return 0
-  tmp="$SYSCONFIG.tmp.$$"
-  filter_netbird_environment "$SYSCONFIG" "$tmp"
-  if grep -q '[^[:space:]]' "$tmp"; then chmod 0644 "$tmp"; mv -f "$tmp" "$SYSCONFIG"; else rm -f "$tmp" "$SYSCONFIG"; fi
-}
+# Check before every package-manager invocation, including dependency bootstrap
+# and uninstall. A timeout or an unreadable restore state aborts the operation.
+apt_get(){ wait_for_unifi_restore; apt-get "$@"; }
 
 ensure_repo(){
   mkdir -p "$(dirname "$APT_KEY")" "$(dirname "$APT_SOURCE")"
@@ -205,17 +260,22 @@ ensure_repo(){
 netbird_installed(){ dpkg-query -W -f='${Status}' netbird 2>/dev/null | grep -q '^install ok installed$'; }
 
 ensure_package(){
-  mode="$1"; ensure_repo
+  mode="$1"
+  # Package work belongs inside the lifecycle lock, after maintenance units have
+  # been repaired so a failed firmware recovery can be retried by systemd.
+  if ! has gpg; then apt_get update; apt_get install -y ca-certificates gnupg; fi
+  need gpg
+  ensure_repo
   if ! netbird_installed || ! has netbird; then
-    apt-get update
-    if netbird_installed; then apt-get install --reinstall -y netbird; else apt-get install -y netbird; fi
+    apt_get update
+    if netbird_installed; then apt_get install --reinstall -y netbird; else apt_get install -y netbird; fi
     return
   fi
   if [ "$mode" != update ]; then
     if [ "$mode" != auto ] || [ "$NETBIRD_AUTOUPDATE" != true ]; then return 0; fi
   fi
-  if apt-get update; then
-    if ! apt-get install -y netbird; then
+  if apt_get update; then
+    if ! apt_get install -y netbird; then
       log "NetBird update failed; retaining installed package"; systemctl start netbird.service >/dev/null 2>&1 || true
       if [ "$mode" != auto ]; then return 1; fi
     fi
@@ -226,8 +286,12 @@ ensure_package(){
 }
 
 ensure_service(){
-  if ! systemctl cat netbird.service >/dev/null 2>&1; then netbird service install || true; systemctl daemon-reload; fi
-  systemctl enable netbird.service >/dev/null 2>&1 || true; systemctl start netbird.service
+  if ! systemctl cat netbird.service >/dev/null 2>&1; then
+    netbird service install || fail "Failed to install netbird.service"
+    systemctl daemon-reload || fail "Failed to reload netbird.service"
+  fi
+  systemctl enable netbird.service || fail "Failed to enable netbird.service"
+  systemctl start netbird.service || fail "Failed to start netbird.service"
 }
 
 port_notice(){
