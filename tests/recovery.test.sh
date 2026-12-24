@@ -60,7 +60,12 @@ while [ ! -f "$TMP/ready" ]; do
   [ "$attempt" -le 100 ] || { echo 'lock holder did not become ready' >&2; exit 1; }
   sleep 0.05
 done
-if lock_output="$(timeout 5 sh -c 'set -eu; . "$1"; acquire_lock' sh "$REPO_ROOT/package/common.sh" 2>&1)"; then
+if lock_output="$(timeout 5 sh -s "$REPO_ROOT/package/common.sh" 2>&1 <<'EOF'
+set -eu
+. "$1"
+acquire_lock
+EOF
+)"; then
   echo 'concurrent lifecycle operation acquired the lock' >&2; exit 1
 else
   assert test "$?" -eq 1
